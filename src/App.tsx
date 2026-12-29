@@ -1,0 +1,385 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  BestRecords,
+  CarId,
+  CarTuning,
+  DEFAULT_TUNING,
+  DifficultyId,
+  GameMode,
+  HudSnapshot,
+  PhotoFilter,
+  PowerId,
+  TRACK_SPECS,
+  TrackId,
+} from './game/types';
+import { RacingEngine, TouchInputState } from './game/engine';
+import { TitleGarageOverlay } from './components/TitleGarageOverlay';
+import { RacingHUD } from './components/RacingHUD';
+import { FinishOverlay } from './components/FinishOverlay';
+import { MissionsModal } from './components/MissionsModal';
+import { poki } from './game/pokiSdk';
+import {
+  claimMissionReward,
+  getMissionValue,
+  loadProgression,
+  MISSIONS,
+  PlayerProgression,
+  recordRaceResult,
+  saveProgression,
+} from './game/progression';
+
+const RECORDS_STORAGE_KEY = 'apex_overdrive_best_laps_v1';
+const TUNING_STORAGE_KEY = 'apex_overdrive_tuning_v1';
+
+function loadTuning(): CarTuning {
+  try {
+    const raw = window.localStorage.getItem(TUNING_STORAGE_KEY);
+    return raw ? { ...DEFAULT_TUNING, ...(JSON.parse(raw) as Partial<CarTuning>) } : { ...DEFAULT_TUNING };
+  } catch {
+    return { ...DEFAULT_TUNING };
+  }
+}
+
+function loadBestRecords(): BestRecords {
+  try {
+    const raw = window.localStorage.getItem(RECORDS_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as BestRecords) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveBestRecords(records: BestRecords) {
+  try {
+    window.localStorage.setItem(RECORDS_STORAGE_KEY, JSON.stringify(records));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const INITIAL_HUD: HudSnapshot = {
+  phase: 'menu',
+  countdownValue: 3,
+  speedKmh: 0,
+  rpm: 0.14,
+  gear: '1',
+  turboPsi: 0,
+  turboNorm: 0,
+  nos: 100,
+  nosActive: false,
+  boostPadActive: false,
+  drifting: false,
+  driftScore: 0,
+  slipstream: false,
+  wrongWay: false,
+  lap: 1,
+  totalLaps: 3,
+  position: 4,
+  totalRacers: 4,
+  raceTime: 0,
+  currentLapTime: 0,
+  bestLapTime: null,
+  topSpeedReached: 0,
+  totalDriftPoints: 0,
+  cameraMode: 'chase',
+  muted: false,
+  underglow: false,
+  toast: null,
+  minimapRacers: [],
+  finishResults: [],
+  isNewBestLap: false,
+};
+
+export default function App() {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const engineRef = useRef<RacingEngine | null>(null);
+
+  const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
+  const [selectedTrack, setSelectedTrack] = useState<TrackId>('alpine');
+  const [selectedCar, setSelectedCar] = useState<CarId>('valkyrie');
+  const [selectedPaint, setSelectedPaint] = useState<string>('crimson');
+  const [selectedLaps, setSelectedLaps] = useState<number>(3);
+  const [selectedDifficulty, setSelectedDifficulty] = useState<DifficultyId>('pro');
+  const [selectedMode, setSelectedMode] = useState<GameMode>('race');
+  const [roomCode, setRoomCode] = useState<string>('APEX1');
+  const [playerName, setPlayerName] = useState<string>('Racer');
+  const [progression, setProgression] = useState<PlayerProgression>(() => loadProgression());
+  const [missionsOpen, setMissionsOpen] = useState<boolean>(false);
+  const [lastReward, setLastReward] = useState<{ coins: number; xp: number; bonusClaimed: boolean }>({ coins: 0, xp: 0, bonusClaimed: false });
+  const prevPhaseRef = useRef<HudSnapshot['phase']>('menu');
+  const [underglow, setUnderglow] = useState<boolean>(false);
+  const [tuning, setTuning] = useState<CarTuning>(() => loadTuning());
+  const [bestRecords, setBestRecords] = useState<BestRecords>(() => loadBestRecords());
+  const [minimapData, setMinimapData] = useState<{
+    points: Array<{ x: number; z: number }>;
+    bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
+  }>({ points: [], bounds: { minX: -1, maxX: 1, minZ: -1, maxZ: 1 } });
+  const [webglError, setWebglError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    try {
+      const engine = new RacingEngine(
+        container,
+        {
+          onHudUpdate: (snapshot) => setHud(snapshot),
+          onBestLapUpdate: (trackId, time) => {
+            setBestRecords((prev) => {
+              const next = { ...prev, [trackId]: time };
+              saveBestRecords(next);
+              return next;
+            });
+          },
+        },
+        loadBestRecords()
+      );
+      engineRef.current = engine;
+      engine.setTuning(loadTuning());
+      setMinimapData(engine.getTrackMinimapData());
+      void poki.init();
+    } catch (err) {
+      setWebglError(err instanceof Error ? err.message : 'Unable to initialize 3D graphics.');
+    }
+
+    return () => {
+      poki.gameplayStop();
+      engineRef.current?.dispose();
+      engineRef.current = null;
+    };
+  }, []);
+
+  // Track Poki gameplay lifecycle + record XP/Coins/Missions on race finish
+  useEffect(() => {
+    const prev = prevPhaseRef.current;
+    prevPhaseRef.current = hud.phase;
+    if (hud.phase === 'racing' && prev !== 'racing') {
+      poki.gameplayStart();
+    } else if (hud.phase !== 'racing' && prev === 'racing') {
+      poki.gameplayStop();
+    }
+    if (hud.phase === 'finished' && prev !== 'finished') {
+      const won = hud.gameMode !== 'traffic' && hud.position === 1;
+      if (won || (hud.kills ?? 0) >= 3) poki.happyTime(0.9);
+      setProgression((cur) => {
+        const res = recordRaceResult(cur, {
+          won,
+          takedowns: hud.kills ?? 0,
+          nearMisses: hud.nearMissCount ?? 0,
+          coinsCollected: hud.coins ?? 0,
+          driftPoints: hud.totalDriftPoints ?? 0,
+          trafficScore: hud.trafficScore ?? 0,
+        });
+        setLastReward({ coins: res.rewardCoins, xp: res.rewardXp, bonusClaimed: false });
+        return res.next;
+      });
+    }
+  }, [hud.phase, hud.position, hud.gameMode, hud.kills, hud.nearMissCount, hud.coins, hud.totalDriftPoints, hud.trafficScore]);
+
+  const handleSelectTrack = (id: TrackId) => {
+    setSelectedTrack(id);
+    engineRef.current?.loadTrack(id);
+    if (engineRef.current) {
+      setMinimapData(engineRef.current.getTrackMinimapData());
+    }
+  };
+
+  const handleSelectCar = (id: CarId) => {
+    setSelectedCar(id);
+    engineRef.current?.setCar(id);
+  };
+
+  const handleSelectPaint = (id: string) => {
+    setSelectedPaint(id);
+    engineRef.current?.setPaint(id);
+  };
+
+  const handleSelectLaps = (laps: number) => {
+    setSelectedLaps(laps);
+    engineRef.current?.setTotalLaps(laps);
+  };
+
+  const handleSelectDifficulty = (diff: DifficultyId) => {
+    setSelectedDifficulty(diff);
+    engineRef.current?.setDifficulty(diff);
+  };
+
+  const handleToggleUnderglow = (enabled: boolean) => {
+    setUnderglow(enabled);
+    engineRef.current?.setUnderglow(enabled);
+  };
+
+  const handleTuningChange = (next: CarTuning) => {
+    setTuning(next);
+    engineRef.current?.setTuning(next);
+    try {
+      window.localStorage.setItem(TUNING_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleSelectMode = (mode: GameMode) => {
+    setSelectedMode(mode);
+    engineRef.current?.setGameMode(mode);
+    if (mode === 'multiplayer') {
+      engineRef.current?.connectMultiplayerRoom(roomCode, playerName);
+    }
+  };
+
+  const handleStartRace = () => {
+    engineRef.current?.setGameMode(selectedMode);
+    if (selectedMode === 'multiplayer') {
+      engineRef.current?.connectMultiplayerRoom(roomCode, playerName);
+    }
+    engineRef.current?.setTotalLaps(selectedLaps);
+    engineRef.current?.setDifficulty(selectedDifficulty);
+    engineRef.current?.startRace();
+  };
+
+  const handleToggleMute = () => {
+    engineRef.current?.toggleMute();
+  };
+
+  const handleCycleCamera = () => {
+    engineRef.current?.cycleCamera();
+  };
+
+  const handleTogglePause = () => {
+    engineRef.current?.setPaused(hud.phase !== 'paused');
+  };
+
+  const handleExitToMenu = () => {
+    engineRef.current?.returnToMenu();
+  };
+
+  const handleTouchChange = (partial: Partial<TouchInputState>) => {
+    engineRef.current?.setTouchInput(partial);
+  };
+
+  const handleResetToTrack = () => {
+    engineRef.current?.resetPlayerToTrack();
+  };
+
+  const activeTrackName = TRACK_SPECS.find((t) => t.id === selectedTrack)?.name ?? 'Alpine Pass';
+
+  return (
+    <div className={`relative h-[100dvh] w-[100dvw] overflow-hidden bg-[#080b10] touch-none ${hud.phase === 'racing' && !hud.photoMode ? 'cursor-none' : ''}`}>
+      {/* Dedicated isolated WebGL canvas mount */}
+      <div ref={mountRef} className="fixed inset-0 z-0 h-full w-full touch-none" />
+
+      {webglError && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#080b10] p-6 text-center">
+          <div className="max-w-sm rounded-xl border border-white/15 bg-[#10151f] p-6">
+            <h2 className="font-display text-2xl font-bold text-white">3D View Unavailable</h2>
+            <p className="mt-2 text-sm text-slate-300">{webglError}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Menu / Maps / Garage Overlay over live orbiting 3D car */}
+      {!webglError && hud.phase === 'menu' && (
+        <TitleGarageOverlay
+          selectedTrack={selectedTrack}
+          selectedCar={selectedCar}
+          selectedPaint={selectedPaint}
+          selectedLaps={selectedLaps}
+          selectedDifficulty={selectedDifficulty}
+          selectedMode={selectedMode}
+          roomCode={roomCode}
+          playerName={playerName}
+          onlineCount={hud.onlineCount ?? 1}
+          mpConnected={hud.mpConnected ?? false}
+          playerLevel={progression.level}
+          walletCoins={progression.coins}
+          readyMissionsCount={MISSIONS.filter((m) => !progression.claimedMissions.includes(m.id) && getMissionValue(progression, m.metric) >= m.target).length}
+          underglow={underglow}
+          tuning={tuning}
+          muted={hud.muted}
+          bestRecords={bestRecords}
+          onSelectTrack={handleSelectTrack}
+          onSelectCar={handleSelectCar}
+          onSelectPaint={handleSelectPaint}
+          onSelectLaps={handleSelectLaps}
+          onSelectDifficulty={handleSelectDifficulty}
+          onSelectMode={handleSelectMode}
+          onRoomCodeChange={(code) => setRoomCode(code.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 12))}
+          onPlayerNameChange={(name) => setPlayerName(name.slice(0, 16))}
+          onJoinMultiplayer={() => engineRef.current?.connectMultiplayerRoom(roomCode, playerName)}
+          onOpenMissions={() => setMissionsOpen(true)}
+          onToggleUnderglow={handleToggleUnderglow}
+          onTuningChange={handleTuningChange}
+          onToggleMute={handleToggleMute}
+          onStartRace={handleStartRace}
+        />
+      )}
+
+      {!webglError && missionsOpen && (
+        <MissionsModal
+          progression={progression}
+          onClaimMission={(id) => setProgression((p) => claimMissionReward(p, id))}
+          onClose={() => setMissionsOpen(false)}
+        />
+      )}
+
+      {/* Active Racing / Countdown / Paused HUD */}
+      {!webglError && (hud.phase === 'countdown' || hud.phase === 'racing' || hud.phase === 'paused') && (
+        <RacingHUD
+          hud={hud}
+          minimapData={minimapData}
+          onCycleCamera={handleCycleCamera}
+          onToggleWeather={() => engineRef.current?.toggleWeather()}
+          onToggleDayCycle={() => engineRef.current?.toggleDayCycle()}
+          onCycleRadio={() => engineRef.current?.cycleRadio()}
+          onRewindChange={(active) => engineRef.current?.triggerRewind(active)}
+          onTogglePhotoMode={(active, filter?: PhotoFilter) => engineRef.current?.setPhotoMode(active, filter)}
+          onSunElevationChange={(deg) => engineRef.current?.setSunElevation(deg)}
+          onToggleMute={handleToggleMute}
+          onTogglePause={handleTogglePause}
+          onRestartRace={handleStartRace}
+          onResetToTrack={handleResetToTrack}
+          onExitToMenu={handleExitToMenu}
+          onTouchChange={handleTouchChange}
+          onActivatePower={(id: PowerId) => engineRef.current?.activatePower(id)}
+          onUseHeldPower={() => engineRef.current?.useHeldPower()}
+          onTriggerShockwave={() => engineRef.current?.triggerShockwave()}
+        />
+      )}
+
+      {/* Post-Race Finish Leaderboard */}
+      {!webglError && hud.phase === 'finished' && (
+        <FinishOverlay
+          hud={hud}
+          trackName={activeTrackName}
+          rewardCoins={lastReward.coins}
+          rewardXp={lastReward.xp}
+          pokiAvailable={poki.isAvailable()}
+          bonusClaimed={lastReward.bonusClaimed}
+          onClaimDoubleBonus={async () => {
+            if (lastReward.bonusClaimed) return;
+            if (poki.isAvailable()) {
+              const ok = await poki.rewardedBreak((m) => engineRef.current?.setTempMuted(m));
+              if (!ok) return;
+            }
+            setLastReward((r) => ({ ...r, bonusClaimed: true }));
+            setProgression((prev) => {
+              const next = {
+                ...prev,
+                coins: prev.coins + lastReward.coins,
+                totalCoinsEarned: prev.totalCoinsEarned + lastReward.coins,
+              };
+              saveProgression(next);
+              return next;
+            });
+          }}
+          onRaceAgain={async () => {
+            await poki.commercialBreak((m) => engineRef.current?.setTempMuted(m));
+            handleStartRace();
+          }}
+          onBackToMenu={handleExitToMenu}
+        />
+      )}
+    </div>
+  );
+}

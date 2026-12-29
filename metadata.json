@@ -1,0 +1,6 @@
+{
+  "name": "Apex Overdrive",
+  "description": "High-speed 3D street and circuit racing across four scenic maps with turbo boost, nitrous, drifting, AI rivals, and realistic lighting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
