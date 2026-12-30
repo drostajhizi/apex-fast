@@ -1054,7 +1054,7 @@ export const RacingHUD: React.FC<RacingHUDProps> = ({
               </div>
             );
           })()}
-          {hud.gameMode !== 'traffic' && hud.heldPower && (() => {
+          {hud.gameMode !== 'traffic' && hud.gameMode !== 'race' && hud.heldPower && (() => {
             const info = POWER_LIST.find((x) => x.id === hud.heldPower);
             if (!info) return null;
             const OrbIcon = info.Icon;
@@ -1075,8 +1075,8 @@ export const RacingHUD: React.FC<RacingHUDProps> = ({
         </div>
       )}
 
-      {/* Clean 4-Slot Active Power Bar + 360° Shockwave (strictly hidden in pure-skill Traffic mode!) */}
-      {hud.phase === 'racing' && hud.gameMode !== 'traffic' && (
+      {/* Clean 4-Slot Active Power Bar + 360° Shockwave (hidden in pure-skill Race & Traffic modes) */}
+      {hud.phase === 'racing' && hud.gameMode !== 'traffic' && hud.gameMode !== 'race' && (
         <div
           className={`pointer-events-auto fixed left-1/2 -translate-x-1/2 flex items-center gap-1.5 rounded-xl border border-cyan-300/30 bg-slate-950/78 p-1.5 shadow-xl ${
             showTouchControls
@@ -1209,7 +1209,7 @@ export const RacingHUD: React.FC<RacingHUDProps> = ({
             }}
           >
             <div className="flex items-center gap-1.5 sm:gap-2">
-              {hud.gameMode !== 'traffic' && (
+              {hud.gameMode !== 'traffic' && hud.gameMode !== 'race' && (
                 <button
                   type="button"
                   onPointerDown={(e) => {

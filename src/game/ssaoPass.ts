@@ -29,7 +29,7 @@ uniform sampler2D tDepth;
 uniform mat4 uProjection;
 uniform mat4 uInverseProjection;
 uniform vec2 uTexelSize;
-uniform vec3 uKernel[16];
+uniform vec3 uKernel[8];
 uniform float uRadius;
 uniform float uBias;
 uniform float uFadeStart;
@@ -38,7 +38,7 @@ uniform vec3 uSunDirView;
 
 varying vec2 vUv;
 
-float interleavedGradientNoise(vec2 px) {
+float ssaoGradNoise(vec2 px) {
   return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
 }
 
@@ -92,7 +92,7 @@ void main() {
   vec3 normal = reconstructNormal(vUv, posC);
 
   // Per-pixel orthonormal tangent frame rotated by interleaved gradient noise
-  float angle = 6.2831853 * interleavedGradientNoise(gl_FragCoord.xy);
+  float angle = 6.2831853 * ssaoGradNoise(gl_FragCoord.xy);
   vec3 rvec = vec3(cos(angle), sin(angle), 0.0);
   vec3 tangent = rvec - normal * dot(rvec, normal);
   float tLenSq = dot(tangent, tangent);
@@ -110,7 +110,7 @@ void main() {
   float bias = uBias + viewDist * 0.0022;
 
   float occlusion = 0.0;
-  for (int i = 0; i < 16; i++) {
+  for (int i = 0; i < 8; i++) {
     vec3 sampleDir = tbn * uKernel[i];
     vec3 samplePos = posC + sampleDir * radius;
 
@@ -125,24 +125,20 @@ void main() {
     vec3 occPos = getViewPos(sUv, sDepth);
     float depthDelta = abs(posC.z - occPos.z);
     float rangeCheck = smoothstep(radius * 2.2, radius * 0.25, depthDelta);
-    // In right-handed view space (-Z forward), closer geometry has larger (less negative) z.
     float isOccluded = step(samplePos.z + bias, occPos.z);
-    // Slight weighting toward grazing/close contact crevices
     float closeness = clamp(1.0 - depthDelta / (radius * 2.2), 0.25, 1.0);
     occlusion += isOccluded * rangeCheck * closeness;
   }
 
-  float ao = clamp(1.0 - (occlusion / 16.0) * 1.48, 0.0, 1.0);
-  // Multi-bounce GTAO energy compensation keeps sunlit crevices naturally luminous
+  float ao = clamp(1.0 - (occlusion / 8.0) * 1.48, 0.0, 1.0);
   ao = ao / (1.0 + (1.0 - ao) * -0.32);
 
-  // Short-range screen-space ray-marched contact shadows toward the 11-deg sun
-  // Anchors tire contact patches, low splitters & calipers with razor precision
+  // Fast short-range contact shadows near player car
   float contactShadow = 1.0;
-  if (viewDist < 42.0) {
+  if (viewDist < 26.0) {
     vec3 rayPos = posC + normal * 0.03;
-    vec3 rayStep = uSunDirView * (0.28 + viewDist * 0.014);
-    for (int s = 0; s < 5; s++) {
+    vec3 rayStep = uSunDirView * (0.34 + viewDist * 0.016);
+    for (int s = 0; s < 3; s++) {
       rayPos += rayStep;
       vec4 cClip = uProjection * vec4(rayPos, 1.0);
       if (cClip.w <= 0.0001) break;
@@ -153,11 +149,11 @@ void main() {
       vec3 cPos = getViewPos(cUv, cd);
       float diff = cPos.z - rayPos.z;
       if (diff > 0.04 && diff < 0.65) {
-        contactShadow = 0.42;
+        contactShadow = 0.45;
         break;
       }
     }
-    contactShadow = mix(contactShadow, 1.0, smoothstep(22.0, 42.0, viewDist));
+    contactShadow = mix(contactShadow, 1.0, smoothstep(14.0, 26.0, viewDist));
   }
 
   ao = clamp(ao * contactShadow, 0.0, 1.0);
@@ -347,7 +343,7 @@ export class ScreenSpaceAOPass extends Pass {
         uProjection: { value: this.camera.projectionMatrix },
         uInverseProjection: { value: this._invProj },
         uTexelSize: { value: new THREE.Vector2(1 / w, 1 / h) },
-        uKernel: { value: createHemisphereKernel(16) },
+        uKernel: { value: createHemisphereKernel(8) },
         uRadius: { value: options.radius ?? 1.15 },
         uBias: { value: options.bias ?? 0.045 },
         uFadeStart: { value: options.fadeStart ?? 70 },

@@ -1039,8 +1039,8 @@ export function createSkyGradientTexture(topHex: string, horizonHex: string, bot
   const cacheKey = `sky_${topHex}_${horizonHex}_${bottomHex}_${isNight ? 1 : 0}`;
   const cached = rawCanvasTexCache.get(cacheKey);
   if (cached) return cached;
-  const W = 512;
-  const H = 256;
+  const W = 256;
+  const H = 128;
   const [c, ctx] = makeCanvas(W, H);
   const img = ctx.createImageData(W, H);
 
@@ -1050,7 +1050,6 @@ export function createSkyGradientTexture(topHex: string, horizonHex: string, bot
 
   for (let y = 0; y < H; y++) {
     const v = y / H;
-    // Vertical sky gradient with subtle dithering grain (breaks up color banding!)
     let r = 0, g = 0, b = 0;
     if (v < 0.5) {
       const t = Math.pow(v / 0.5, 1.15);
@@ -1064,36 +1063,45 @@ export function createSkyGradientTexture(topHex: string, horizonHex: string, bot
       b = THREE.MathUtils.lerp(cHor.b, cBot.b, t) * 255;
     }
 
+    const altitudeFade = !isNight && v > 0.05 && v < 0.52 ? Math.sin(((v - 0.05) / 0.47) * Math.PI) : 0;
+    const horBand = !isNight ? Math.exp(-Math.pow((v - 0.50) * 11.0, 2)) : 0;
+    const urbanBand = isNight && v < 0.52 ? Math.exp(-Math.pow((v - 0.48) * 9.5, 2)) : 0;
+
     for (let x = 0; x < W; x++) {
       const u = x / W;
       const idx = (y * W + x) * 4;
-      const dither = (hashPeriodic(x, y, W, H, 991) - 0.5) * 4.5;
+      const dither = (hashPeriodic(x, y, W, H, 991) - 0.5) * 3.5;
 
       let cr = r + dither;
       let cg = g + dither;
       let cb = b + dither;
 
-      if (!isNight && v > 0.08 && v < 0.52) {
-        // Multi-octave soft atmospheric FBM clouds seamlessly wrapping horizontally
-        const cloudField = fbmPeriodic(u, v * 1.4, 5, 3, 4, 709);
-        const wispField = fbmPeriodic(u, v * 2.2, 10, 4, 2, 743);
-        const altitudeFade = Math.sin(((v - 0.08) / 0.44) * Math.PI);
-        const density = Math.max(0, (cloudField * 0.72 + wispField * 0.28) - 0.46) * 2.2 * altitudeFade;
-        const alpha = Math.min(0.68, density);
-        // Warm sunlit cloud undersides near horizon
-        const sunMix = Math.pow(v / 0.52, 1.4);
-        const clR = THREE.MathUtils.lerp(248, Math.min(255, cHor.r * 255 + 24), sunMix * 0.65);
-        const clG = THREE.MathUtils.lerp(250, Math.min(255, cHor.g * 255 + 16), sunMix * 0.65);
-        const clB = THREE.MathUtils.lerp(255, Math.min(255, cHor.b * 255 + 8), sunMix * 0.5);
-        cr = THREE.MathUtils.lerp(cr, clR, alpha);
-        cg = THREE.MathUtils.lerp(cg, clG, alpha);
-        cb = THREE.MathUtils.lerp(cb, clB, alpha);
+      if (!isNight && v > 0.05 && v < 0.52) {
+        const cloudField = fbmPeriodic(u, v * 1.45, 5, 3, 3, 709);
+        const density = Math.max(0, cloudField - 0.45) * 2.35 * altitudeFade;
+        const alpha = Math.min(0.76, density);
+        if (alpha > 0.01) {
+          const sunOffset = valueNoisePeriodic(u, Math.max(0.02, v - 0.032) * 1.45, 5, 3, 709);
+          const litEdge = THREE.MathUtils.clamp((cloudField - sunOffset) * 3.6 + 0.55, 0.0, 1.0);
+          const sunMix = Math.pow(v / 0.52, 1.45);
+          const baseR = THREE.MathUtils.lerp(cTop.r * 195 + 48, cHor.r * 220 + 26, sunMix);
+          const baseG = THREE.MathUtils.lerp(cTop.g * 205 + 50, cHor.g * 214 + 18, sunMix);
+          const baseB = THREE.MathUtils.lerp(cTop.b * 218 + 52, cHor.b * 210 + 14, sunMix);
+          const topR = THREE.MathUtils.lerp(255, Math.min(255, cHor.r * 255 + 32), sunMix * 0.65);
+          const topG = THREE.MathUtils.lerp(252, Math.min(255, cHor.g * 255 + 18), sunMix * 0.65);
+          const topB = THREE.MathUtils.lerp(246, Math.min(255, cHor.b * 255 + 8), sunMix * 0.55);
+          cr = THREE.MathUtils.lerp(cr, THREE.MathUtils.lerp(baseR, topR, litEdge), alpha);
+          cg = THREE.MathUtils.lerp(cg, THREE.MathUtils.lerp(baseG, topG, litEdge), alpha);
+          cb = THREE.MathUtils.lerp(cb, THREE.MathUtils.lerp(baseB, topB, litEdge), alpha);
+        }
+        cr = THREE.MathUtils.lerp(cr, cHor.r * 255 + 14, horBand * 0.30);
+        cg = THREE.MathUtils.lerp(cg, cHor.g * 255 + 10, horBand * 0.28);
+        cb = THREE.MathUtils.lerp(cb, cHor.b * 255 + 6, horBand * 0.22);
       } else if (isNight && v < 0.52) {
-        // Subtle atmospheric haze bands on Tokyo night sky
-        const haze = (fbmPeriodic(u, v, 4, 3, 3, 829) - 0.5) * 18;
-        cr += haze * 0.7;
-        cg += haze * 0.9;
-        cb += haze * 1.3;
+        const haze = (fbmPeriodic(u, v * 1.2, 5, 3, 2, 829) - 0.48) * 26;
+        cr += haze * 0.7 + urbanBand * 26;
+        cg += haze * 0.9 + urbanBand * 18;
+        cb += haze * 1.4 + urbanBand * 38;
       }
 
       img.data[idx] = clampByte(cr);
@@ -1105,12 +1113,17 @@ export function createSkyGradientTexture(topHex: string, horizonHex: string, bot
   ctx.putImageData(img, 0, 0);
 
   if (isNight) {
-    for (let i = 0; i < 360; i++) {
-      const x = Math.random() * W;
-      const y = Math.random() * H * 0.42;
-      const alpha = 0.22 + Math.random() * 0.72;
-      ctx.fillStyle = `rgba(226,240,255,${alpha})`;
-      const s = Math.random() > 0.88 ? 1.8 : 1;
+    // Color-temperature varied crisp starfield (cool blue-white, neutral, faint warm gold)
+    const starPalette = ['226,240,255', '196,222,255', '255,244,220', '255,255,255'];
+    for (let i = 0; i < 420; i++) {
+      const rx = hashPeriodic(i, 17, 1024, 1024, 313);
+      const ry = hashPeriodic(i, 53, 1024, 1024, 617);
+      const x = rx * W;
+      const y = Math.pow(ry, 1.35) * H * 0.43;
+      const alpha = 0.20 + hashPeriodic(i, 91, 1024, 1024, 809) * 0.75;
+      const col = starPalette[i % starPalette.length];
+      ctx.fillStyle = `rgba(${col},${alpha})`;
+      const s = i % 11 === 0 ? 1.85 : 1;
       ctx.fillRect(x, y, s, s);
     }
   }

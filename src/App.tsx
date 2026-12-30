@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { Component, ErrorInfo, ReactNode, useEffect, useRef, useState } from 'react';
 import {
   BestRecords,
+  CAR_SPECS,
   CarId,
   CarTuning,
   DEFAULT_TUNING,
@@ -18,6 +19,10 @@ import { RacingHUD } from './components/RacingHUD';
 import { FinishOverlay } from './components/FinishOverlay';
 import { MissionsModal } from './components/MissionsModal';
 import { poki } from './game/pokiSdk';
+import { preloadAllGameAssets } from './game/assetPreloader';
+import { LoadingScreen, LoadingVariant } from './components/LoadingScreen';
+import raceLoadingHero from './assets/images/race_loading_hero.jpg';
+import modeSwitchShowcase from './assets/images/mode_switch_showcase.jpg';
 import {
   claimMissionReward,
   getMissionValue,
@@ -90,7 +95,48 @@ const INITIAL_HUD: HudSnapshot = {
   isNewBestLap: false,
 };
 
+class AppErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean; message: string }> {
+  state = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Unexpected rendering error.' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('Apex Speedstorm runtime error:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="fixed inset-0 flex items-center justify-center bg-[#080b10] p-6 text-center text-slate-100">
+          <div className="max-w-sm rounded-xl border border-cyan-300/30 bg-[#101c44] p-6">
+            <h2 className="font-display text-2xl font-bold text-white">تعذر تحميل العرض</h2>
+            <p className="mt-2 text-xs text-slate-300">{this.state.message}</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-4 rounded-lg bg-cyan-400 px-5 py-2 text-sm font-bold text-[#071533] cursor-pointer"
+            >
+              إعادة التحميل
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
+  return (
+    <AppErrorBoundary>
+      <ApexSpeedstormApp />
+    </AppErrorBoundary>
+  );
+}
+
+function ApexSpeedstormApp() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<RacingEngine | null>(null);
 
@@ -115,35 +161,87 @@ export default function App() {
     bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
   }>({ points: [], bounds: { minX: -1, maxX: 1, minZ: -1, maxZ: 1 } });
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [engineReady, setEngineReady] = useState<boolean>(false);
+  const [loadPercent, setLoadPercent] = useState<number>(6);
+  const [loadLabel, setLoadLabel] = useState<string>('جاري تشغيل المحرك...');
+  const [transition, setTransition] = useState<{
+    active: boolean;
+    variant: LoadingVariant;
+    title: string;
+    label: string;
+    percent: number;
+  } | null>(null);
+  const transitionSeqRef = useRef<number>(0);
+
+  // Warm-cache both full-bleed loading artworks immediately so switching modes never flashes blank
+  useEffect(() => {
+    const a = new Image();
+    a.src = raceLoadingHero;
+    const b = new Image();
+    b.src = modeSwitchShowcase;
+  }, []);
 
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
+    let cancelled = false;
 
-    try {
-      const engine = new RacingEngine(
-        container,
-        {
-          onHudUpdate: (snapshot) => setHud(snapshot),
-          onBestLapUpdate: (trackId, time) => {
-            setBestRecords((prev) => {
-              const next = { ...prev, [trackId]: time };
-              saveBestRecords(next);
-              return next;
-            });
+    const boot = async () => {
+      try {
+        // Preload HTTPS high-detail car models + all local track textures (<7.5s hard deadline)
+        await preloadAllGameAssets((info) => {
+          if (cancelled) return;
+          setLoadPercent(info.percent);
+          setLoadLabel(info.label);
+        }, 7500);
+
+        if (cancelled) return;
+        setLoadPercent(80);
+        setLoadLabel('جاري بناء الحلبة والإضاءة...');
+        // Yield a frame so the progress bar paints smoothly before WebGL init
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 20));
+        if (cancelled) return;
+
+        const engine = new RacingEngine(
+          container,
+          {
+            onHudUpdate: (snapshot) => setHud(snapshot),
+            onBestLapUpdate: (trackId, time) => {
+              setBestRecords((prev) => {
+                const next = { ...prev, [trackId]: time };
+                saveBestRecords(next);
+                return next;
+              });
+            },
           },
-        },
-        loadBestRecords()
-      );
-      engineRef.current = engine;
-      engine.setTuning(loadTuning());
-      setMinimapData(engine.getTrackMinimapData());
-      void poki.init();
-    } catch (err) {
-      setWebglError(err instanceof Error ? err.message : 'Unable to initialize 3D graphics.');
-    }
+          loadBestRecords()
+        );
+        engineRef.current = engine;
+        engine.setTuning(loadTuning());
+        setMinimapData(engine.getTrackMinimapData());
+
+        setLoadPercent(92);
+        setLoadLabel('جاري تجهيز الظلال والانعكاسات...');
+        await engine.warmupShaders();
+        if (cancelled) return;
+
+        setLoadPercent(100);
+        setLoadLabel('جاهز للانطلاق!');
+        void poki.init();
+        // Brief smooth finish beat so player sees 100% before garage opens
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 220));
+        if (!cancelled) setEngineReady(true);
+      } catch (err) {
+        if (!cancelled) {
+          setWebglError(err instanceof Error ? err.message : 'Unable to initialize 3D graphics.');
+        }
+      }
+    };
+
+    void boot();
 
     return () => {
+      cancelled = true;
       poki.gameplayStop();
       engineRef.current?.dispose();
       engineRef.current = null;
@@ -177,17 +275,95 @@ export default function App() {
     }
   }, [hud.phase, hud.position, hud.gameMode, hud.kills, hud.nearMissCount, hud.coins, hud.totalDriftPoints, hud.trafficScore]);
 
-  const handleSelectTrack = (id: TrackId) => {
-    setSelectedTrack(id);
-    engineRef.current?.loadTrack(id);
-    if (engineRef.current) {
-      setMinimapData(engineRef.current.getTrackMinimapData());
+  const MODE_TITLES: Record<GameMode, string> = {
+    race: 'طور السباق السريع',
+    pursuit: 'طور المطاردة',
+    traffic: 'طور الزحام الحر',
+    multiplayer: 'اللعب الجماعي أونلاين',
+  };
+
+  const runTransition = async (
+    variant: LoadingVariant,
+    title: string,
+    startLabel: string,
+    work: () => void | Promise<void>,
+    minDurationMs = 950,
+    onBeforeClose?: () => void,
+  ) => {
+    const seq = ++transitionSeqRef.current;
+    const t0 = performance.now();
+    setTransition({ active: true, variant, title, label: startLabel, percent: 18 });
+
+    // Force browser to paint the luxury loading artwork BEFORE running heavy WebGL rebuilds
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => window.setTimeout(resolve, 55)),
+    );
+    if (transitionSeqRef.current !== seq) return;
+
+    setTransition({ active: true, variant, title, label: 'جاري تحديث الحلبة والسيارات...', percent: 48 });
+    try {
+      await work();
+      if (transitionSeqRef.current !== seq) return;
+      setTransition({ active: true, variant, title, label: 'جاري تجهيز الإضاءة والظلال...', percent: 78 });
+      if (engineRef.current) {
+        await Promise.race([
+          engineRef.current.warmupShaders(),
+          new Promise<void>((res) => window.setTimeout(res, 2200)),
+        ]);
+      }
+    } catch {
+      // Keep UI responsive even if a transition step throws
+    }
+    if (transitionSeqRef.current !== seq) return;
+
+    // Wait remaining smooth beat (capped strictly under 8s total) so transition never flickers abruptly
+    const elapsed = performance.now() - t0;
+    const waitMs = Math.min(Math.max(0, minDurationMs - elapsed), 6500);
+    if (waitMs > 0) {
+      setTransition({ active: true, variant, title, label: 'جاري التحقق النهائي...', percent: 92 });
+      await new Promise<void>((resolve) => window.setTimeout(resolve, waitMs));
+      if (transitionSeqRef.current !== seq) return;
+    }
+
+    setTransition({ active: true, variant, title, label: 'جاهز!', percent: 100 });
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 180));
+    if (transitionSeqRef.current === seq) {
+      onBeforeClose?.();
+      setTransition(null);
     }
   };
 
+  const handleSelectTrack = (id: TrackId) => {
+    if (id === selectedTrack && engineRef.current) return;
+    setSelectedTrack(id);
+    const trackName = TRACK_SPECS.find((t) => t.id === id)?.name ?? 'الحلبة';
+    void runTransition(
+      'mode',
+      `حلبة ${trackName}`,
+      'جاري تجهيز المسار والخامات...',
+      () => {
+        engineRef.current?.loadTrack(id);
+        if (engineRef.current) {
+          setMinimapData(engineRef.current.getTrackMinimapData());
+        }
+      },
+      1200,
+    );
+  };
+
   const handleSelectCar = (id: CarId) => {
+    if (id === selectedCar && engineRef.current) return;
     setSelectedCar(id);
-    engineRef.current?.setCar(id);
+    const carName = CAR_SPECS.find((c) => c.id === id)?.name ?? 'السيارة';
+    void runTransition(
+      'mode',
+      `سيارة ${carName}`,
+      'جاري تجهيز السيارة الجديدة والطلاء...',
+      () => {
+        engineRef.current?.setCar(id);
+      },
+      850,
+    );
   };
 
   const handleSelectPaint = (id: string) => {
@@ -221,21 +397,43 @@ export default function App() {
   };
 
   const handleSelectMode = (mode: GameMode) => {
+    if (mode === selectedMode && engineRef.current) return;
     setSelectedMode(mode);
-    engineRef.current?.setGameMode(mode);
-    if (mode === 'multiplayer') {
-      engineRef.current?.connectMultiplayerRoom(roomCode, playerName);
-    }
+    void runTransition(
+      'mode',
+      MODE_TITLES[mode],
+      'جاري تحميل الطور وتجهيز السيارات...',
+      () => {
+        engineRef.current?.setGameMode(mode);
+        if (mode === 'multiplayer') {
+          engineRef.current?.connectMultiplayerRoom(roomCode, playerName);
+        }
+        if (engineRef.current) {
+          setMinimapData(engineRef.current.getTrackMinimapData());
+        }
+      },
+      1400,
+    );
   };
 
   const handleStartRace = () => {
-    engineRef.current?.setGameMode(selectedMode);
-    if (selectedMode === 'multiplayer') {
-      engineRef.current?.connectMultiplayerRoom(roomCode, playerName);
-    }
-    engineRef.current?.setTotalLaps(selectedLaps);
-    engineRef.current?.setDifficulty(selectedDifficulty);
-    engineRef.current?.startRace();
+    void runTransition(
+      'race',
+      'انطلاق السباق',
+      'جاري تجهيز خط البداية والمتسابقين...',
+      () => {
+        engineRef.current?.setGameMode(selectedMode);
+        if (selectedMode === 'multiplayer') {
+          engineRef.current?.connectMultiplayerRoom(roomCode, playerName);
+        }
+        engineRef.current?.setTotalLaps(selectedLaps);
+        engineRef.current?.setDifficulty(selectedDifficulty);
+      },
+      1100,
+      () => {
+        engineRef.current?.startRace();
+      },
+    );
   };
 
   const handleToggleMute = () => {
@@ -251,7 +449,15 @@ export default function App() {
   };
 
   const handleExitToMenu = () => {
-    engineRef.current?.returnToMenu();
+    void runTransition(
+      'mode',
+      'العودة للمرآب',
+      'جاري تجهيز المرآب والعرض ثلاثي الأبعاد...',
+      () => {
+        engineRef.current?.returnToMenu();
+      },
+      800,
+    );
   };
 
   const handleTouchChange = (partial: Partial<TouchInputState>) => {
@@ -269,6 +475,24 @@ export default function App() {
       {/* Dedicated isolated WebGL canvas mount */}
       <div ref={mountRef} className="fixed inset-0 z-0 h-full w-full touch-none" />
 
+      {!engineReady && !webglError && (
+        <LoadingScreen
+          variant="race"
+          title="سباق السرعة القصوى"
+          percent={loadPercent}
+          label={loadLabel}
+        />
+      )}
+
+      {engineReady && transition?.active && !webglError && (
+        <LoadingScreen
+          variant={transition.variant}
+          title={transition.title}
+          percent={transition.percent}
+          label={transition.label}
+        />
+      )}
+
       {webglError && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#080b10] p-6 text-center">
           <div className="max-w-sm rounded-xl border border-white/15 bg-[#10151f] p-6">
@@ -279,7 +503,7 @@ export default function App() {
       )}
 
       {/* Menu / Maps / Garage Overlay over live orbiting 3D car */}
-      {!webglError && hud.phase === 'menu' && (
+      {engineReady && !webglError && hud.phase === 'menu' && (
         <TitleGarageOverlay
           selectedTrack={selectedTrack}
           selectedCar={selectedCar}

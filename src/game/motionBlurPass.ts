@@ -113,7 +113,7 @@ uniform float uEnabled;
 
 varying vec2 vUv;
 
-float interleavedGradientNoise(vec2 px) {
+float mblurGradNoise(vec2 px) {
   return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
 }
 
@@ -136,12 +136,12 @@ void main() {
     return;
   }
 
-  float jitter = interleavedGradientNoise(gl_FragCoord.xy) - 0.5;
+  float jitter = mblurGradNoise(gl_FragCoord.xy) - 0.5;
   vec3 sum = base.rgb;
   float totalW = 1.0;
 
-  for (int i = 0; i < 12; i++) {
-    float t = (float(i) + 0.5) / 12.0 - 0.5 + jitter * 0.085;
+  for (int i = 0; i < 6; i++) {
+    float t = (float(i) + 0.5) / 6.0 - 0.5 + jitter * 0.14;
     vec2 sUv = clamp(vUv + vel * t, vec2(0.001), vec2(0.999));
     vec4 sData = texture2D(tVelocity, sUv);
     float sDepth = sData.z;

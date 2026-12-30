@@ -1190,7 +1190,7 @@ export function buildTrack(
     strength: trackId === 'midnight' ? 0.18 : 0.16,
     tintStrength: trackId === 'canyon' ? 0.08 : 0.06,
     roughnessStrength: 0.14,
-    strataStrength: trackId === 'canyon' ? 0.42 : trackId === 'alpine' ? 0.08 : 0,
+    strataStrength: trackId === 'canyon' ? 0.48 : trackId === 'alpine' ? 0.18 : trackId === 'coastal' ? 0.10 : 0,
     strataFreq: 0.09,
   });
   disposables.push(terrainMat);

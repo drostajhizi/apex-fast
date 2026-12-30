@@ -41,7 +41,7 @@ uniform float uHeadlightsOn;
 
 varying vec2 vUv;
 
-float interleavedGradientNoise(vec2 px) {
+float vfogGradNoise(vec2 px) {
   return fract(52.9829189 * fract(dot(px, vec2(0.06711056, 0.00583715))));
 }
 
@@ -67,49 +67,29 @@ void main() {
   float dist = length(toFrag);
   vec3 rayDir = toFrag / max(dist, 0.0001);
 
-  float sunCos = max(dot(rayDir, uSunDir), 0.0);
-  // Dual-lobe Henyey-Greenstein Mie scattering around the golden-hour 11-deg sun
-  float miePhaseBroad = hgPhase(sunCos, 0.58) * 1.45;
-  float miePhaseTight = hgPhase(sunCos, 0.86) * (uIsNight > 0.5 ? 0.14 : 0.42);
-  float mieMix = clamp(miePhaseBroad * 0.42 + miePhaseTight * 0.35, 0.0, 1.0);
+  float sunCos = clamp(dot(rayDir, uSunDir), 0.0, 1.0);
+  // Subtle natural Mie tint near the horizon without blinding whiteout spikes
+  float miePhaseBroad = hgPhase(sunCos, 0.52) * 0.65;
+  float mieMix = clamp(miePhaseBroad * 0.28, 0.0, 0.55);
   vec3 scatterColor = mix(uFogColor, uSunColor, mieMix);
 
-  // Bruneton-inspired ozone & Rayleigh horizon tint on sky/grazing angles
+  // Subtle ozone horizon warmth
   float zenith = clamp(rayDir.y, 0.0, 1.0);
   vec3 ozoneTwilight = uIsNight > 0.5 ? vec3(0.05, 0.10, 0.22) : vec3(0.32, 0.22, 0.42);
-  float ozoneBand = exp(-abs(zenith - 0.10) * 14.0) * (uIsNight > 0.5 ? 0.22 : 0.35);
+  float ozoneBand = exp(-abs(zenith - 0.10) * 14.0) * (uIsNight > 0.5 ? 0.16 : 0.22);
   scatterColor = mix(scatterColor, ozoneTwilight, ozoneBand * (1.0 - sunCos * 0.65));
 
-  if (uIsNight < 0.5) {
-    // Keep warm sun scatter tight near the solar disc & distant mist instead of washing out the whole screen
-    scatterColor += uSunColor * (pow(sunCos, 42.0) * 0.24 + pow(sunCos, 160.0) * 0.72);
-  }
-
-  // --- 1. Distant Valley-Only Exponential Height Fog (keeps foreground crisp & high-contrast!) ---
+  // Distant-only gentle atmospheric haze (keeps road, rivals & corners 100% clear)
   float fogAmount = 0.0;
   bool isSky = depth >= 0.9999;
 
-  if (!isSky) {
-    float h0 = uCameraPos.y - uGroundY;
-    float dy = worldPos.y - uCameraPos.y;
-    float k = uHeightFalloff;
-
-    float kh0 = clamp(h0 * k, -1.2, 18.0);
-    float kdy = clamp(dy * k, -14.0, 18.0);
-    float integral;
-    if (abs(kdy) < 0.001) {
-      integral = dist * exp(-kh0);
-    } else {
-      integral = dist * exp(-kh0) * (1.0 - exp(-kdy)) / kdy;
-    }
-    // Zero fog inside 160m so road lanes, traffic cars, barriers, and corners stay razor-sharp!
-    float nearMask = smoothstep(160.0, 440.0, dist);
-    fogAmount = (1.0 - exp(-uDensity * integral)) * nearMask;
-    fogAmount = clamp(fogAmount, 0.0, 0.22);
-  } else {
-    // Subtle atmospheric horizon band without washing out sky clarity
-    float horizonBand = pow(1.0 - clamp(abs(rayDir.y), 0.0, 1.0), 13.0);
-    fogAmount = horizonBand * (uIsNight > 0.5 ? 0.11 : 0.13);
+  if (!isSky && dist > 0.01 && dist < 4000.0) {
+    float nearMask = smoothstep(240.0, 560.0, dist);
+    fogAmount = (1.0 - exp(-uDensity * 0.45 * dist)) * nearMask;
+    fogAmount = clamp(fogAmount, 0.0, 0.10);
+  } else if (isSky) {
+    float horizonBand = pow(1.0 - clamp(abs(rayDir.y), 0.0, 1.0), 14.0);
+    fogAmount = horizonBand * (uIsNight > 0.5 ? 0.08 : 0.09);
   }
 
   vec3 color = mix(base.rgb, scatterColor, fogAmount);
@@ -133,27 +113,27 @@ void main() {
     vec2 toSun = uSunScreenUv - vUv;
     float sunDist = length(toSun);
     float maxSpan = min(sunDist, 0.72);
-    vec2 rayStep = (toSun / max(sunDist, 0.0001)) * (maxSpan / 16.0);
+    vec2 rayStep = (toSun / max(sunDist, 0.0001)) * (maxSpan / 8.0);
 
-    float jitter = interleavedGradientNoise(gl_FragCoord.xy);
+    float jitter = vfogGradNoise(gl_FragCoord.xy);
     vec2 sUv = vUv + rayStep * jitter;
 
     float illumination = 0.0;
     float decay = 1.0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 8; i++) {
       if (sUv.x >= 0.0 && sUv.x <= 1.0 && sUv.y >= 0.0 && sUv.y <= 1.0) {
         float sd = texture2D(tDepth, sUv).x;
         float skyOpen = smoothstep(0.9965, 0.9996, sd);
         illumination += skyOpen * decay;
       }
       sUv += rayStep;
-      decay *= 0.90;
+      decay *= 0.82;
     }
-    illumination /= 16.0;
+    illumination /= 8.0;
 
-    float shaftMask = pow(sunCos, 4.0) * (isSky ? 0.35 : 0.65);
+    float shaftMask = pow(sunCos, 6.0) * (isSky ? 0.22 : 0.35);
     float rayWeight = illumination * shaftMask * uSunFacing * uRayIntensity;
-    color += uSunColor * rayWeight * 0.14;
+    color += uSunColor * min(rayWeight * 0.045, 0.06);
   }
 
   gl_FragColor = vec4(color, base.a);

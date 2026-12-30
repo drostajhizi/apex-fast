@@ -42,10 +42,15 @@ uniform float uSpeedNorm;
 uniform float uBoost;
 uniform float uSuperBoost;
 uniform float uFreezeTint;
+uniform float uGrainSeed;
 
 varying vec2 vUv;
 
-vec3 agxDefaultContrastApprox(vec3 x) {
+float agxFilmGrain(vec2 uv, float seed) {
+  return fract(sin(dot(uv * 913.7 + seed, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+}
+
+vec3 customAgxContrastApprox(vec3 x) {
   vec3 x2 = x * x;
   vec3 x4 = x2 * x2;
   return + 15.5     * x4 * x2
@@ -79,7 +84,7 @@ vec3 agxFilmicPunchy(vec3 color) {
   color = log2(color);
   color = (color - minEv) / (maxEv - minEv);
   color = clamp(color, 0.0, 1.0);
-  color = agxDefaultContrastApprox(color);
+  color = customAgxContrastApprox(color);
 
   // Crisp eye-comfortable motorsport grading (clear road/sky separation, bright midtones, zero haze)
   const vec3 lw = vec3(0.2126, 0.7152, 0.0722);
@@ -160,6 +165,9 @@ void main() {
     srgb = mix(srgb, srgb * vec3(0.76, 0.95, 1.18) + ice * 0.08, uFreezeTint * 0.55);
     srgb += ice * vigAmt * uFreezeTint * 0.24;
   }
+
+  // Subtle cinematic micro film grain (breaks sky/gradient banding with zero extra GPU passes)
+  srgb = clamp(srgb + agxFilmGrain(vUv, uGrainSeed) * 0.014, 0.0, 1.0);
 
   gl_FragColor = vec4(srgb, 1.0);
 }
@@ -243,6 +251,7 @@ export class AgXOutputPass extends Pass {
         uBoost: { value: 0.0 },
         uSuperBoost: { value: 0.0 },
         uFreezeTint: { value: 0.0 },
+        uGrainSeed: { value: 0.0 },
       },
       vertexShader: FULLSCREEN_VERT,
       fragmentShader: AGX_FRAG,
@@ -318,23 +327,26 @@ export class AgXOutputPass extends Pass {
     this.agxMat.uniforms.uHasHistory.value = this.hasHistory ? 1.0 : 0.0;
     this.agxMat.uniforms.uExposure.value = renderer.toneMappingExposure;
     this.agxMat.uniforms.uAdaptedExposure.value = this.adaptedExposure;
+    this.agxMat.uniforms.uGrainSeed.value = ((this.agxMat.uniforms.uGrainSeed.value as number) + 1.37) % 97.0;
 
     this.fsQuad.material = this.agxMat;
-    renderer.setRenderTarget(this.outRT);
-    renderer.clear(true, false, false);
-    this.fsQuad.render(renderer);
-
-    // 2. Present outRT strictly to screen & store as next frame's TAAU history
-    this.copyMat.uniforms.tSource.value = this.outRT.texture;
-    this.fsQuad.material = this.copyMat;
-    renderer.setRenderTarget(this.renderToScreen ? null : _writeBuffer);
-    this.fsQuad.render(renderer);
-
     if ((this.agxMat.uniforms.uTaauBlend.value as number) > 0.001) {
+      renderer.setRenderTarget(this.outRT);
+      renderer.clear(true, false, false);
+      this.fsQuad.render(renderer);
+
+      this.copyMat.uniforms.tSource.value = this.outRT.texture;
+      this.fsQuad.material = this.copyMat;
+      renderer.setRenderTarget(this.renderToScreen ? null : _writeBuffer);
+      this.fsQuad.render(renderer);
+
       renderer.setRenderTarget(this.historyRT);
       this.fsQuad.render(renderer);
       this.hasHistory = true;
     } else {
+      renderer.setRenderTarget(this.renderToScreen ? null : _writeBuffer);
+      renderer.clear(true, false, false);
+      this.fsQuad.render(renderer);
       this.hasHistory = false;
     }
 

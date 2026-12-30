@@ -34,6 +34,7 @@ import {
 } from './types';
 import { BuiltTrack, buildTrack } from './tracks';
 import { BuiltCar, buildSupercar } from './carModel';
+import { buildGltfSupercar, hasLoadedGltfCar } from './carGltfLoader';
 import { RacingAudio } from './audio';
 import { createContactShadowTexture, createSmokeTexture } from './textures';
 import { MultiplayerClient, RemotePlayerState } from './multiplayer';
@@ -653,6 +654,11 @@ export class RacingEngine {
   private mpTakedownCooldown = new Map<string, number>();
   private mpPeers = new Map<string, { state: RemotePlayerState; car: BuiltCar; label: THREE.Sprite; targetX: number; targetY: number; targetZ: number; targetHeading: number }>();
 
+  // Upgrade #49: Automatic dynamic FPS governor (keeps main sun light always intact)
+  private emaFrameMs = 16.6;
+  private perfTier: 0 | 1 | 2 = 0;
+  private perfCheckTimer = 0;
+
   private onKeyDownBound: (e: KeyboardEvent) => void;
   private onKeyUpBound: (e: KeyboardEvent) => void;
   private onResizeBound: () => void;
@@ -711,8 +717,8 @@ export class RacingEngine {
     this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.pmremGenerator.compileEquirectangularShader();
 
-    const w = container.clientWidth || window.innerWidth;
-    const h = container.clientHeight || window.innerHeight;
+    const w = Math.max(1, container.clientWidth || window.innerWidth || 1280);
+    const h = Math.max(1, container.clientHeight || window.innerHeight || 720);
     this.camera = new THREE.PerspectiveCamera(60, w / h, 0.25, 1600);
 
     // High-contrast outdoor rig: sky blue top fill + dark asphalt ground bounce
@@ -759,7 +765,7 @@ export class RacingEngine {
     this.sunDiscTex.colorSpace = THREE.SRGBColorSpace;
     const sunMat = new THREE.SpriteMaterial({
       map: this.sunDiscTex,
-      color: new THREE.Color('#ffd49b').multiplyScalar(8.5),
+      color: new THREE.Color('#ffd49b').multiplyScalar(2.6),
       transparent: true,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
@@ -767,7 +773,7 @@ export class RacingEngine {
       fog: false,
     });
     this.sunDisc = new THREE.Sprite(sunMat);
-    this.sunDisc.scale.set(360, 360, 1);
+    this.sunDisc.scale.set(210, 210, 1);
     this.sunDisc.frustumCulled = false;
     this.sunDisc.renderOrder = -1;
     this.scene.add(this.sunDisc);
@@ -785,7 +791,7 @@ export class RacingEngine {
 
     if (!this.isSoftwareGl) {
       const prInit = this.renderer.getPixelRatio();
-      this.planarReflection = new PlanarReflection(Math.round(w * prInit), Math.round(h * prInit), 0.35);
+      this.planarReflection = new PlanarReflection(Math.round(w * prInit), Math.round(h * prInit), 0.28);
     }
 
     // Load default track & cars immediately so frame 1 is alive and gorgeous!
@@ -863,8 +869,6 @@ export class RacingEngine {
       // AgX Filmic Punchy tone mapping + optical edge CA + retinal exposure + TAAU + sRGB runs strictly LAST
       this.agxOutputPass = new AgXOutputPass(Math.round(w * pr), Math.round(h * pr));
       this.composer.addPass(this.agxOutputPass);
-
-      this.renderer.compile(this.scene, this.camera);
     }
 
     // Bind events
@@ -1272,8 +1276,8 @@ export class RacingEngine {
         p.mesh.position.set(x, y, z);
         p.vx = vx; p.vy = vy; p.vz = vz;
         p.startScale = scale;
-        p.endScale = scale * 3.85;
-        p.startOpacity = opacity;
+        p.endScale = scale * 1.95;
+        p.startOpacity = opacity * 0.72;
         p.groundY = undefined;
         p.gravity = undefined;
         p.bounce = undefined;
@@ -1674,8 +1678,8 @@ export class RacingEngine {
       }
     }
 
-    // 3. Stylized Sun Lens Flare (lightweight angle-based fade — zero CPU raycast stall!)
-    if (this.flareSprites.length > 0 && !this.track.spec.isNight) {
+    // 3. Disable unoccluded giant sun lens-flare overlays during racing so turns toward the sun never flash/fog the screen
+    if (this.flareSprites.length > 0 && !this.track.spec.isNight && this.phase === 'menu') {
       const sd = this.track.spec.sunDirection;
       _vecA.set(sd[0], sd[1], sd[2]).normalize();
       _vecB.copy(this.camera.position).addScaledVector(_vecA, 500);
@@ -1803,7 +1807,7 @@ export class RacingEngine {
       this.fog.density = 0;
     } else {
       this.fog.color.set(spec.fogColor);
-      this.fog.density = this.volumetricFogPass ? spec.fogDensity * 0.45 : spec.fogDensity * 0.72;
+      this.fog.density = spec.fogDensity * 0.22;
       this.syncVolumetricFog();
     }
 
@@ -1814,10 +1818,10 @@ export class RacingEngine {
     this.sunLight.color.set(spec.sunColor);
     this.sunLight.intensity = spec.sunIntensity;
     this.sunDisc.visible = !spec.isNight;
-    // Push sun disc into linear HDR radiance (> 1.0) so ACES Filmic rolls off softly without clipping
+    // Keep sun disc HDR controlled so UnrealBloomPass never washes the frame in white fog
     (this.sunDisc.material as THREE.SpriteMaterial).color
       .set(spec.sunColor)
-      .multiplyScalar(spec.isNight ? 1.8 : 8.5);
+      .multiplyScalar(spec.isNight ? 1.4 : 2.6);
     this.rimLight.color.set(spec.rimColor);
     this.rimLight.intensity = spec.rimIntensity;
 
@@ -1908,10 +1912,10 @@ export class RacingEngine {
   private syncVolumetricFog() {
     if (!this.volumetricFogPass || !this.track) return;
     const spec = this.track.spec;
-    this.fog.density = spec.fogDensity * 0.45;
-    const density = spec.id === 'canyon' ? 0.00072 : spec.id === 'alpine' ? 0.00062 : spec.id === 'coastal' ? 0.00052 : 0.00068;
-    const heightFalloff = spec.id === 'canyon' ? 0.11 : spec.id === 'alpine' ? 0.115 : spec.id === 'coastal' ? 0.125 : 0.13;
-    const rayIntensity = spec.isNight ? 0.10 : spec.id === 'canyon' ? 0.16 : 0.12;
+    this.fog.density = this.gameMode === 'traffic' ? 0 : spec.fogDensity * 0.22;
+    const density = spec.id === 'canyon' ? 0.00038 : spec.id === 'alpine' ? 0.00032 : spec.id === 'coastal' ? 0.00028 : 0.00036;
+    const heightFalloff = spec.id === 'canyon' ? 0.12 : spec.id === 'alpine' ? 0.125 : spec.id === 'coastal' ? 0.13 : 0.135;
+    const rayIntensity = spec.isNight ? 0.04 : 0.06;
     this.volumetricFogPass.setParams({
       fogColor: spec.fogColor,
       sunColor: spec.sunColor,
@@ -1934,16 +1938,52 @@ export class RacingEngine {
     this.emitHud();
   }
 
+  private createCarModel(
+    spec: CarSpec,
+    paintHex: string,
+    accentHex: string,
+    isPlayer: boolean,
+    isNight: boolean,
+  ): BuiltCar {
+    if (hasLoadedGltfCar()) {
+      try {
+        return buildGltfSupercar(spec, paintHex, accentHex, isPlayer, isNight);
+      } catch {
+        // Safe fallback if GLB cloning ever fails on exotic browser
+      }
+    }
+    return buildSupercar(spec, paintHex, accentHex, isPlayer, isNight);
+  }
+
+  public async warmupShaders(): Promise<void> {
+    if (this.disposed || this.isSoftwareGl) return;
+    try {
+      const rAny = this.renderer as THREE.WebGLRenderer & {
+        compileAsync?: (s: THREE.Scene, c: THREE.Camera) => Promise<unknown>;
+      };
+      if (typeof rAny.compileAsync === 'function') {
+        await Promise.race([
+          rAny.compileAsync(this.scene, this.camera),
+          new Promise<void>((res) => window.setTimeout(res, 1500)),
+        ]);
+      } else {
+        this.renderer.compile(this.scene, this.camera);
+      }
+    } catch {
+      // Non-fatal; shaders compile lazily on first draw
+    }
+  }
+
   private swapPlayerCar(carId: CarId) {
     if (!this.player || !this.track) return;
     const playerSpec = CAR_SPECS.find((c) => c.id === carId)!;
     const swatch = PAINT_SWATCHES.find((s) => s.id === this.currentPaintId) ?? PAINT_SWATCHES[0];
     const isNight = this.track.spec.isNight;
 
-    // Remove & dispose ONLY the player's car (leave all AI rivals + nameplates + CubeCamera untouched!)
+    // Remove & dispose ONLY the player's car (leave all AI rivals + nameplates untouched!)
     const prevCar = this.player.car;
     this.scene.remove(prevCar.group);
-    const nextCar = buildSupercar(playerSpec, swatch.hex, swatch.accentHex, true, isNight);
+    const nextCar = this.createCarModel(playerSpec, swatch.hex, swatch.accentHex, true, isNight);
     nextCar.setPaint(swatch.hex, swatch.metalness, swatch.roughness);
     nextCar.setPaintFinish(this.tuning.finish);
     nextCar.setStance(this.tuning.rideHeight, this.tuning.camberDeg, this.tuning.wheelOffset);
@@ -2542,7 +2582,7 @@ export class RacingEngine {
     ];
 
     configs.forEach((cfg, idx) => {
-      const car = buildSupercar(cfg.spec, cfg.color, cfg.accent, cfg.isPlayer, isNight);
+      const car = this.createCarModel(cfg.spec, cfg.color, cfg.accent, cfg.isPlayer, isNight);
       if (cfg.isPlayer) {
         car.setPaint(cfg.color, swatch.metalness, swatch.roughness);
         car.setPaintFinish(this.tuning.finish);
@@ -2733,8 +2773,10 @@ export class RacingEngine {
 
       this.step(dt);
       this.updateAtmosphereFX(rawStepDt);
-      // Planar reflection ONLY on wet asphalt / rain at 0.35x scale (huge FPS boost on clear tracks!)
-      const wantsRefl = this.weather === 'rain' || (Boolean(this.track?.spec.isWet) && this.gameMode !== 'traffic');
+      // Planar reflection ONLY on wet asphalt / rain at 0.35x scale (and auto-paused if FPS drops below 30!)
+      const wantsRefl =
+        this.perfTier === 0 &&
+        (this.weather === 'rain' || (Boolean(this.track?.spec.isWet) && this.gameMode !== 'traffic'));
       if (this.planarReflection && this.track && this.player && !this.isSoftwareGl && wantsRefl) {
         this.planarReflection.update(
           this.renderer,
@@ -2787,6 +2829,23 @@ export class RacingEngine {
         this.renderer.render(this.scene, this.camera);
       }
 
+      // Automatic dynamic FPS governor: protect smooth FPS in both menu & race
+      if (!this.isSoftwareGl && (this.phase === 'racing' || this.phase === 'countdown' || this.phase === 'menu')) {
+        const ms = Math.min(200, Math.max(4, rawDt * 1000));
+        this.emaFrameMs = this.emaFrameMs * 0.90 + ms * 0.10;
+        this.perfCheckTimer += rawStepDt;
+        if (this.perfCheckTimer >= 1.5) {
+          this.perfCheckTimer = 0;
+          if (this.emaFrameMs > 30 && this.perfTier < 2) {
+            this.perfTier = (this.perfTier + 1) as 0 | 1 | 2;
+            this.applyPerfTier();
+          } else if (this.emaFrameMs < 18.0 && this.perfTier > 0) {
+            this.perfTier = (this.perfTier - 1) as 0 | 1 | 2;
+            this.applyPerfTier();
+          }
+        }
+      }
+
       if (this.isSoftwareGl) {
         this.afterDraw(tick);
       } else {
@@ -2828,15 +2887,15 @@ export class RacingEngine {
       this.track.update(this.simTime, dt, _vecA.set(this.player.x, this.player.y, this.player.z));
     }
 
-    // Keep directional sun shadow box centered on the player so long soft 14-deg shadows stay crisp!
+    // Texel-snapped directional sun shadow box (Upgrade #4): eliminates crawling/shimmering shadow edges!
     if (this.player && this.track) {
       const sd = this.track.spec.sunDirection;
-      this.sunLight.target.position.set(this.player.x, this.player.y, this.player.z);
-      this.sunLight.position.set(
-        this.player.x + sd[0] * 185,
-        this.player.y + sd[1] * 185,
-        this.player.z + sd[2] * 185
-      );
+      const texelSize = (38 * 2) / 1024;
+      const sx = Math.round(this.player.x / texelSize) * texelSize;
+      const sy = Math.round(this.player.y / texelSize) * texelSize;
+      const sz = Math.round(this.player.z / texelSize) * texelSize;
+      this.sunLight.target.position.set(sx, sy, sz);
+      this.sunLight.position.set(sx + sd[0] * 185, sy + sd[1] * 185, sz + sd[2] * 185);
       this.sunLight.target.updateMatrixWorld();
 
       if (this.sunDisc.visible) {
@@ -4484,14 +4543,17 @@ export class RacingEngine {
     const driftBoosting = this.driftBoostTimer > 0;
     const boosting = p.nosActive || p.boostPadTimer > 0 || driftBoosting;
 
-    if (this.cameraMode === 'chase') {
-      // Cinematic Need for Speed dynamic rig camera: swings wide on drifts, pulls back on NOS/Drift-Turbo & banks into turns
-      const gPull = THREE.MathUtils.clamp(p.longG * 0.62, -0.7, 1.25);
-      const driftPull = driftBoosting ? (this.driftBoostStage === 2 ? 1.05 : 0.55) : 0;
-      const dist = 7.3 + speedNorm * 1.65 + gPull + (boosting ? 0.85 : 0) + driftPull;
-      const height = 2.68 + speedNorm * 0.36 - THREE.MathUtils.clamp(-p.longG * 0.16, 0, 0.28);
-      const driftSwing = THREE.MathUtils.clamp(p.lateralSpeed * 0.115 + p.latG * 0.30, -2.15, 2.15);
+    void speedNorm;
+    void boosting;
+    void driftBoosting;
 
+    if (this.cameraMode === 'chase') {
+      // Strictly constant camera distance & height at all speeds, accelerations, and boosts
+      const dist = 7.3;
+      const height = 2.68;
+      const driftSwing = THREE.MathUtils.clamp(p.lateralSpeed * 0.08 + p.latG * 0.18, -1.25, 1.25);
+
+      // Lock exact radial distance behind the car so high speed never stretches the camera gap
       _vecA.set(
         p.x - fx * dist + rx * driftSwing,
         p.y + height,
@@ -4499,8 +4561,8 @@ export class RacingEngine {
       );
       _vecB.set(p.x + fx * 11.5, p.y + 1.22, p.z + fz * 11.5);
 
-      this.camPos.lerp(_vecA, 1 - Math.exp(-8.2 * dt));
-      this.camLook.lerp(_vecB, 1 - Math.exp(-12.5 * dt));
+      this.camPos.copy(_vecA);
+      this.camLook.copy(_vecB);
     } else if (this.cameraMode === 'bumper') {
       _vecA.set(p.x + fx * 2.1, p.y + 0.85, p.z + fz * 2.1);
       _vecB.set(p.x + fx * 28, p.y + 0.78, p.z + fz * 28);
@@ -4523,27 +4585,24 @@ export class RacingEngine {
       this.camLook.copy(_vecB);
     }
 
-    // Apply micro shake during NOS / collisions & subtle cornering camera roll bank
+    // Apply micro shake during collisions & subtle cornering camera roll bank
     const shakeX = this.cameraShake > 0.01 ? (Math.random() - 0.5) * this.cameraShake : 0;
     const shakeY = this.cameraShake > 0.01 ? (Math.random() - 0.5) * this.cameraShake : 0;
     this.camera.position.set(this.camPos.x + shakeX, this.camPos.y + shakeY, this.camPos.z);
     this.camera.lookAt(this.camLook);
     if (this.cameraMode === 'chase') {
-      const bankTilt = THREE.MathUtils.clamp(-p.latG * 0.018 - p.roadBank * 0.42, -0.09, 0.09);
+      const bankTilt = THREE.MathUtils.clamp(-p.latG * 0.016 - p.roadBank * 0.38, -0.08, 0.08);
       this.camera.rotation.z += bankTilt;
     }
 
-    // Dynamic FOV widening with speed, boost, Drift-to-Boost FOV punch, AND narrow/portrait aspect ratios
+    // Constant FOV regardless of speed/boost so apparent camera distance never changes
     const aspectBoost = this.camera.aspect < 1.15 ? Math.min(24, (1.15 - this.camera.aspect) * 34) : 0;
-    const targetFov =
-      (this.cameraMode === 'bumper' ? 68 : 58) +
-      aspectBoost +
-      speedNorm * 18 +
-      (boosting ? 9 : 0) +
-      this.fovPunch;
-    this.currentFov = THREE.MathUtils.damp(this.currentFov, targetFov, this.fovPunch > 1 ? 11.5 : 6.8, dt);
-    this.camera.fov = this.currentFov;
-    this.camera.updateProjectionMatrix();
+    const targetFov = (this.cameraMode === 'bumper' ? 68 : 58) + aspectBoost;
+    if (Math.abs(this.currentFov - targetFov) > 0.01) {
+      this.currentFov = targetFov;
+      this.camera.fov = targetFov;
+      this.camera.updateProjectionMatrix();
+    }
 
     // Suppress unused helper warnings cleanly
     void _vecC; void _quatA; void _eulerA;
@@ -4582,7 +4641,14 @@ export class RacingEngine {
         }
         const sc = THREE.MathUtils.lerp(p.startScale, p.endScale, t);
         p.mesh.scale.set(sc, sc, sc);
-        p.mesh.material.opacity = p.startOpacity * (isSmoke ? Math.pow(1 - t, 1.35) : (1 - t));
+        let alpha = p.startOpacity * (isSmoke ? Math.pow(1 - t, 1.35) : (1 - t));
+        if (isSmoke) {
+          const dSq = p.mesh.position.distanceToSquared(this.camera.position);
+          if (dSq < 10.24) {
+            alpha *= Math.max(0, (dSq - 2.25) / 7.99);
+          }
+        }
+        p.mesh.material.opacity = alpha;
       }
     };
     stepPool(this.smokePool, true);
@@ -4724,13 +4790,35 @@ export class RacingEngine {
     });
   }
 
+  private applyPerfTier() {
+    const shadowsOn = !this.isSoftwareGl && this.perfTier < 2;
+    this.renderer.shadowMap.enabled = shadowsOn;
+    this.sunLight.castShadow = shadowsOn;
+    if (this.ssaoPass) {
+      this.ssaoPass.enabled = this.perfTier < 2;
+    }
+    if (this.motionBlurPass) {
+      this.motionBlurPass.enabled = this.perfTier === 0;
+    }
+    if (this.planarReflection) {
+      const enableRefl =
+        this.perfTier === 0 &&
+        (this.weather === 'rain' || (Boolean(this.track?.spec.isWet) && this.gameMode !== 'traffic'));
+      this.planarReflection.setEnabled(enableRefl);
+    }
+    this.lastResizeW = 0;
+    this.lastResizeH = 0;
+    this.handleResize();
+  }
+
   private handleResize() {
     const w = this.container.clientWidth || window.innerWidth;
     const h = this.container.clientHeight || window.innerHeight;
     if (w <= 0 || h <= 0 || (w === this.lastResizeW && h === this.lastResizeH)) return;
     this.lastResizeW = w;
     this.lastResizeH = h;
-    const pr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.25);
+    const maxPr = this.perfTier === 0 ? 1.25 : this.perfTier === 1 ? 1.0 : 0.85;
+    const pr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, maxPr);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
@@ -7026,7 +7114,7 @@ export class RacingEngine {
       return;
     }
     const spec = CAR_SPECS.find((c) => c.id === peer.carId) ?? CAR_SPECS[0];
-    const car = buildSupercar(spec, peer.paintHex || '#00a8ff', '#ffe04d', false, this.track?.spec.isNight ?? false);
+    const car = this.createCarModel(spec, peer.paintHex || '#00a8ff', '#ffe04d', false, this.track?.spec.isNight ?? false);
     const label = this.createNameplateSprite(peer.name, peer.paintHex || '#38bdf8');
     car.group.add(label);
     car.group.position.set(peer.x, peer.y, peer.z);
